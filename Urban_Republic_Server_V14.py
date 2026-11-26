@@ -1,8 +1,33 @@
-import asyncio,json,math,os,time,uuid
+import asyncio,json,math,os,time,uuid,hmac,hashlib,base64
 from pathlib import Path
 from aiohttp import web
 clients={}; players={}; last={}; cooldown={}; respawn={}
 LIMIT=100
+chat_last={}
+def vip_valid(token):
+    secret=os.getenv('VIP_CHAT_SECRET','')
+    if not secret or not isinstance(token,str) or len(token)>512: return False
+    try:
+        payload,sig=token.rsplit('.',1)
+        expected=hmac.new(secret.encode(),payload.encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected,sig): return False
+        data=json.loads(base64.urlsafe_b64decode(payload+'='*(-len(payload)%4)))
+        return data.get('vip') is True and float(data['exp'])>time.time()
+    except (ValueError,TypeError,KeyError,OverflowError): return False
+async def chat(uid,sock,d,now):
+    if now-chat_last.get(uid,-100)<1.2: return
+    chat_last[uid]=now
+    channel=d.get('channel','global')
+    if channel not in ('global','vip'): return
+    if channel=='vip' and not vip_valid(d.get('vipToken',d.get('token'))):
+        await send(sock,{'type':'chat_error','channel':'vip','message':'VIP required'})
+        return
+    body=d.get('text',d.get('message',''))
+    if not isinstance(body,str): return
+    body=' '.join(body.split())[:240]
+    if not body: return
+    name='Player '+uid[:6]
+    await emit({'type':'chat','channel':channel,'from':uid,'name':name,'text':body,'message':body,'color':'#ffd700' if channel=='vip' else '#ffffff','time':int(time.time()*1000)})
 WEAPONS=[(50,.330,45,.12),(80,.600,48,.1),(22,.095,34,.17),(30,.120,48,.12),(42,.145,65,.1),(38,.120,70,.09),(95,.800,22,.24),(100,1,95,.055)]
 BUILDINGS=[(i*40+a*12,j*40+b*12,5,5) for i in range(-3,4) for j in range(-3,4) for a in (-1,1) for b in (-1,1)]+[(-12,6.85,5,.02)]
 def free(x,z): return abs(x)<137 and abs(z)<137 and not any(abs(x-bx)<w+.05 and abs(z-bz)<d+.05 for bx,bz,w,d in BUILDINGS)
@@ -12,7 +37,7 @@ async def send(sock,data):
     except Exception: await sock.close()
 async def emit(data): await asyncio.gather(*(send(s,data) for s in list(clients.values())))
 async def home(r): return web.FileResponse(Path(__file__).with_name('Urban_Republic_V14.html'))
-async def health(r): return web.json_response({'online':len(clients),'capacity':LIMIT,'protocol':14})
+async def health(r): return web.json_response({'online':len(clients),'capacity':LIMIT,'protocol':14,'chat':True,'vipChatConfigured':bool(os.getenv('VIP_CHAT_SECRET'))})
 async def ws(r):
     if len(clients)>=LIMIT: return web.Response(status=503,text='Server full')
     sock=web.WebSocketResponse(heartbeat=20,max_msg_size=1024,compress=False);await sock.prepare(r)
@@ -26,6 +51,8 @@ async def ws(r):
             try:
                 d=json.loads(msg.data)
                 if not isinstance(d,dict): continue
+                if d.get('type')=='chat':
+                    await chat(uid,sock,d,now);continue
                 if p['hp']<=0: continue
                 if d.get('type')=='fire':
                     w=d['weapon'];a=float(d['a'])
@@ -51,7 +78,7 @@ async def ws(r):
                 p.update(x=x,z=z,a=a%(2*math.pi),car=bool(d.get('car')));last[uid]=now
             except (ValueError,TypeError,KeyError,OverflowError): continue
     finally:
-        for m in (clients,players,last,cooldown,respawn): m.pop(uid,None)
+        for m in (clients,players,last,cooldown,respawn,chat_last): m.pop(uid,None)
     return sock
 async def broadcast(app):
     while True:
