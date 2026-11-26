@@ -1,5 +1,6 @@
 import asyncio,json,math,os,time,uuid,hmac,hashlib,base64
 from pathlib import Path
+import asyncpg, secrets, re
 from aiohttp import web
 clients={}; players={}; last={}; cooldown={}; respawn={}
 LIMIT=100
@@ -22,14 +23,14 @@ async def chat(uid,sock,d,now):
     chat_last[uid]=now
     channel=d.get('channel','global')
     if channel not in ('global','vip'): return
-    if channel=='vip' and not vip_valid(d.get('vipToken',d.get('token'))):
+    if channel=='vip' and not players[uid].get('vip'):
         await send(sock,{'type':'chat_error','channel':'vip','message':'VIP required'})
         return
     body=d.get('text',d.get('message',''))
     if not isinstance(body,str): return
     body=' '.join(body.split())[:240]
     if not body: return
-    name='Player '+uid[:6]
+    name=players[uid].get('name','Player '+uid[:6])
     await emit({'type':'chat','channel':channel,'from':uid,'name':name,'text':body,'message':body,'color':'#ffd700' if channel=='vip' else '#ffffff','time':int(time.time()*1000)},room_of[uid])
 WEAPONS=[(50,.330,45,.12),(80,.600,48,.1),(22,.095,34,.17),(30,.120,48,.12),(42,.145,65,.1),(38,.120,70,.09),(95,.800,22,.24),(100,1,95,.055)]
 BUILDINGS=[(i*40+a*12,j*40+b*12,5,5) for i in range(-3,4) for j in range(-3,4) for a in (-1,1) for b in (-1,1)]+[(-12,6.85,5,.02)]
@@ -40,7 +41,34 @@ async def send(sock,data):
     except Exception: await sock.close()
 async def emit(data,room): await asyncio.gather(*(send(s,data) for uid,s in list(clients.items()) if room_of.get(uid)==room))
 async def home(r): return web.FileResponse(Path(__file__).with_name('Urban_Republic_V14.html'))
-async def health(r): return web.json_response({'online':len(clients),'capacity':LIMIT,'protocol':14,'chat':True,'rooms':[{'id':k,'name':v,'online':room_count(k),'capacity':50} for k,v in ROOMS.items()],'vipChatConfigured':bool(os.getenv('VIP_CHAT_SECRET'))})
+async def health(r): return web.json_response({'online':len(clients),'capacity':LIMIT,'protocol':14,'chat':True,'rooms':[{'id':k,'name':v,'online':room_count(k),'capacity':50} for k,v in ROOMS.items()],'vipChatConfigured':r.app['db'] is not None,'accountsReady':r.app['db'] is not None})
+async def accounts(app):
+    app['db']=None
+    try:
+        app['db']=await asyncpg.create_pool(os.environ['DATABASE_URL'],min_size=1,max_size=4,timeout=10)
+        await app['db'].execute("""CREATE TABLE IF NOT EXISTS urban_accounts(login text PRIMARY KEY, salt text NOT NULL, password_hash text NOT NULL, vip boolean NOT NULL DEFAULT false, money bigint NOT NULL DEFAULT 500, cars jsonb NOT NULL DEFAULT '[]')""")
+    except Exception:
+        print('Account database unavailable',flush=True)
+        if app['db']: await app['db'].close()
+        app['db']=None
+    yield
+    if app['db']: await app['db'].close()
+def password_hash(password,salt):
+    return hashlib.scrypt(password.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
+async def authenticate(app,d):
+    db=app['db']
+    if db is None: return None,'Database unavailable'
+    name=d.get('login',''); password=d.get('password','')
+    if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_]{3,24}',name) or not isinstance(password,str) or not 8<=len(password)<=128: return None,'Login 3-24 letters/digits; password 8-128 characters'
+    name=name.lower()
+    if d.get('mode')=='register':
+        salt=secrets.token_hex(16)
+        digest=await asyncio.to_thread(password_hash,password,salt)
+        row=await db.fetchrow('INSERT INTO urban_accounts(login,salt,password_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING login,vip,money',name,salt,digest)
+        return (dict(row),None) if row else (None,'Login already exists')
+    row=await db.fetchrow('SELECT * FROM urban_accounts WHERE login=$1',name)
+    if not row or not hmac.compare_digest(await asyncio.to_thread(password_hash,password,row['salt']),row['password_hash']): return None,'Invalid login or password'
+    return {k:row[k] for k in ('login','vip','money')},None
 async def ws(r):
     room=r.query.get('room','yaroslavl')
     if room not in ROOMS: return web.Response(status=400,text='Unknown server')
@@ -51,6 +79,7 @@ async def ws(r):
     except BaseException:
         room_of.pop(uid,None);raise
     clients[uid]=sock;last[uid]=0;cooldown[uid]=0
+    auth_required=r.query.get('account')=='1'; authenticated=False; auth_at=-100
     players[uid]={'x':0,'z':0,'a':0,'car':False,'hp':100,'kills':0,'life':0}
     try:
         await sock.send_json({'id':uid,'protocol':14,'room':room,'capacity':50})
@@ -60,6 +89,20 @@ async def ws(r):
             try:
                 d=json.loads(msg.data)
                 if not isinstance(d,dict): continue
+                if d.get('type')=='auth':
+                    if authenticated or now-auth_at<2: continue
+                    auth_at=now
+                    try: account,error=await authenticate(r.app,d)
+                    except Exception: account,error=None,'Database unavailable'
+                    if account:
+                        if any(v.get('name')==account['login'] for k,v in players.items() if k!=uid):
+                            await send(sock,{'type':'auth_error','message':'Account already online'});continue
+                        authenticated=True
+                        p.update(name=account['login'],vip=account['vip'])
+                        await send(sock,{'type':'auth_ok',**account})
+                    else: await send(sock,{'type':'auth_error','message':error})
+                    continue
+                if auth_required and not authenticated: continue
                 if d.get('type')=='chat':
                     await chat(uid,sock,d,now);continue
                 if p['hp']<=0: continue
@@ -102,5 +145,5 @@ async def background(app):
     task=asyncio.create_task(broadcast(app));yield;task.cancel()
     try: await task
     except asyncio.CancelledError: pass
-app=web.Application();app.add_routes([web.get('/',home),web.get('/health',health),web.get('/ws',ws)]);app.cleanup_ctx.append(background)
+app=web.Application();app.add_routes([web.get('/',home),web.get('/health',health),web.get('/ws',ws)]);app.cleanup_ctx.append(accounts);app.cleanup_ctx.append(background)
 if __name__=='__main__': web.run_app(app,host='0.0.0.0',port=int(os.getenv('PORT','8080')))
